@@ -529,10 +529,10 @@ impl State {
         }
     }
 
-    /// If the saved position is off the map (or inside a wall), move to the room's spawn point.
+    /// If the saved position is off the map, move to the room's spawn point.
     fn check_spawn(&mut self) {
         let Some(me) = self.users.get(&self.me_id) else { return };
-        if self.world.blocked(me.x, me.y) {
+        if self.world.void(me.x, me.y) {
             self.respawn();
         }
     }
