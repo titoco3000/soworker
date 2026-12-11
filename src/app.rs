@@ -82,7 +82,17 @@ pub struct CallUi {
     /// that meeting: when to try again (`now` seconds), and how many tries in a row so far (for the back-off).
     pub rejoin_at: Option<f64>,
     pub drops: u32,
+    /// Someone else was in this LiveKit room at some point, and since when nobody is (they all left): gaia may keep a
+    /// meeting with only us in it, so after `ALONE_GRACE` seconds we leave the call ourselves.
+    pub had_peers: bool,
+    pub alone_since: Option<f64>,
+    /// `ignore_room` is set because everyone else left (not because we walked out): a gaia event that shows others in
+    /// the meeting again, or no meeting, lifts it.
+    pub left_alone: bool,
 }
+
+/// How long we stay in a call after the last other person left it.
+const ALONE_GRACE: f64 = 20.0;
 
 /// A walk out of the meeting area waiting for the user's yes: the click target and whether it was a teleport.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -502,6 +512,11 @@ impl State {
                 });
                 let before = self.cluster.as_ref().map(|c| c.conversation_id.clone());
                 self.cluster = c;
+                if self.call.left_alone && self.cluster.as_ref().is_none_or(|c| c.users.len() > 1) {
+                    // someone is back (or the meeting is gone): the room we left for being alone is fine to join again
+                    self.call.left_alone = false;
+                    self.call.ignore_room = None;
+                }
                 self.sync_call();
                 let after = self.cluster.as_ref().map(|c| c.conversation_id.clone());
                 if after != before && after.is_some() && self.chat.open && self.chat.tab == crate::chatstate::Tab::Area {
@@ -962,6 +977,7 @@ impl State {
     /// Leaving = tell the server we are in no zone, drop the call, and do not rejoin until we walk out and back.
     fn leave_meeting(&mut self) {
         self.call.ignore_room = self.call.want.clone().or_else(|| self.call.joined.clone());
+        self.call.left_alone = false;
         self.call.want = None;
         self.call.rejoin_at = None;
         self.media_out.push(MediaCmd::Leave);
@@ -1202,6 +1218,8 @@ impl State {
                 self.call.talking_since = None;
                 self.call.recording = None;
                 self.call.peers = None;
+                self.call.had_peers = false;
+                self.call.alone_since = None;
                 self.cam_paused = false;
                 self.dock.pinned = None;
                 self.dock.tile_full = false;
@@ -1256,7 +1274,16 @@ impl State {
                     self.say(format!("{who} asked you to mute"), now);
                 }
             }
-            MediaEvent::Peers(p) => self.call.peers = Some(p),
+            MediaEvent::Peers(p) => {
+                if !p.is_empty() {
+                    self.call.had_peers = true;
+                    self.call.alone_since = None;
+                } else if self.call.had_peers && self.call.alone_since.is_none() {
+                    eprintln!("[{now:6.1}] everyone else left the call: leaving it in {ALONE_GRACE:.0}s unless someone joins");
+                    self.call.alone_since = Some(now);
+                }
+                self.call.peers = Some(p);
+            }
             MediaEvent::HandSetBy { from, raised } => {
                 // like SoWork's client: the message says what our hand should be, and we set it ourselves
                 if raised != self.call.hand.is_some() {
@@ -1403,6 +1430,7 @@ impl State {
             || self.profile.as_ref().is_some_and(|p| p.meter.is_some()) // the level meter moves
             || (self.call.hand.is_some() && self.call.talking_since.is_some()) // the hand may go down in a moment
             || self.call.rejoin_at.is_some() // a dropped call is joined again in a moment
+            || self.call.alone_since.is_some() // a call nobody else is in is left in a moment
             || k.up || k.down || k.left || k.right
             || self.users.values().any(|u| u.id != self.me_id && (u.tx - u.x).hypot(u.ty - u.y) > 0.5)
     }
@@ -1414,6 +1442,16 @@ impl State {
             self.call.rejoin_at = None;
             eprintln!("[{now:6.1}] rejoining the call");
             self.sync_call();
+        }
+        if self.call.joined.is_some() && self.call.alone_since.is_some_and(|t| now - t >= ALONE_GRACE) {
+            eprintln!("[{now:6.1}] alone in the call: leaving it");
+            self.call.alone_since = None;
+            self.call.ignore_room = self.call.joined.clone();
+            self.call.left_alone = true;
+            self.call.want = None;
+            self.call.rejoin_at = None;
+            self.media_out.push(MediaCmd::Leave);
+            self.say("everyone else left: call closed", now);
         }
         if self.world.rebuild_if_dirty() {
             self.check_spawn();
@@ -1807,6 +1845,59 @@ mod tests {
         st.leave_meeting();
         st.apply_media(MediaEvent::Left, 24.5);
         assert!(st.call.rejoin_at.is_none());
+    }
+
+    #[test]
+    fn a_call_everyone_else_left_is_closed() {
+        use crate::proto::{ClusterInfo, LkToken};
+        let cluster = |users: &[&str]| Net::Cluster(Some(ClusterInfo {
+            id: "c".into(),
+            conversation_id: "conv".into(),
+            users: users.iter().map(|u| (u.to_string(), u.to_string())).collect(),
+            token: Some(LkToken { token: "t".into(), api_host: "lk.example".into(), room_id: "RM".into() }),
+            unsupported: None,
+        }));
+        let count = |st: &mut State, f: fn(&MediaCmd) -> bool| st.media_out.drain(..).filter(|c| f(c)).count();
+        let joins = |c: &MediaCmd| matches!(c, MediaCmd::Join { .. });
+        let leaves = |c: &MediaCmd| matches!(c, MediaCmd::Leave);
+        let peer = || vec![("kury".to_string(), "Kury".to_string())];
+
+        // alone from the start (we sat down in an empty meeting area): stay
+        let mut st = State::new("me", true);
+        st.apply(cluster(&["me"]), 0.0);
+        st.apply_media(MediaEvent::Joined("RM".into()), 0.5);
+        st.apply_media(MediaEvent::Peers(vec![]), 0.5);
+        st.media_out.clear();
+        st.update(0.0, 100.0);
+        assert_eq!(count(&mut st, leaves), 0);
+
+        // someone visits and goes; gaia says nothing
+        let mut st = State::new("me", true);
+        st.apply(cluster(&["me", "kury"]), 0.0);
+        st.apply_media(MediaEvent::Joined("RM".into()), 0.5);
+        st.apply_media(MediaEvent::Peers(peer()), 0.6);
+        st.apply_media(MediaEvent::Peers(vec![]), 10.0);
+        assert!(st.is_active());
+        st.media_out.clear();
+        st.update(0.0, 25.0);
+        assert_eq!(count(&mut st, leaves), 0, "not before the grace period");
+        // they come back in time: the timer stops
+        st.apply_media(MediaEvent::Peers(peer()), 26.0);
+        st.update(0.0, 40.0);
+        assert_eq!(count(&mut st, leaves), 0);
+        st.apply_media(MediaEvent::Peers(vec![]), 50.0);
+        st.update(0.0, 70.0);
+        assert_eq!(count(&mut st, leaves), 1, "twenty seconds alone");
+        st.apply_media(MediaEvent::Left, 70.1);
+        assert!(st.call.rejoin_at.is_none(), "not a drop");
+        assert!(!crate::meeting::visible(&st));
+
+        // the same stale meeting again: stays closed
+        st.apply(cluster(&["me"]), 80.0);
+        assert_eq!(count(&mut st, joins), 0);
+        // gaia shows someone with us again: back in
+        st.apply(cluster(&["me", "ana"]), 90.0);
+        assert_eq!(count(&mut st, joins), 1);
     }
 
     #[test]
