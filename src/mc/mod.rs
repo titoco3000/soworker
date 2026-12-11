@@ -475,7 +475,6 @@ impl Bridge {
     }
 
     fn cmd(&mut self, name: &str, arg: &str, now: f64) {
-        use crate::meeting::{Ctl, Hit};
         let st = &mut self.st;
         match name {
             "mic" => st.toggle_mic(),
@@ -492,7 +491,7 @@ impl Bridge {
                 st.set_available(a);
                 st.say(if a { "You are available" } else { "You are away" }, now);
             }
-            "leave" if st.call.joined.is_some() || st.call.want.is_some() => st.dock_press(Hit::Ctl(Ctl::Leave), now),
+            "leave" if st.call.joined.is_some() || st.call.want.is_some() => st.leave_meeting(), // no walk to the desk: the avatar follows the player
             "leave" => st.say("Not in a meeting", now),
             // a snowball hitting a coworker's villager: the arg is the user id
             "wave_id" => {

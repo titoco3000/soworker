@@ -26,7 +26,8 @@ Files: `~/.config/soworker/` (session, `settings.json`), log in `~/.local/state/
 | | |
 |---|---|
 | Walk | WASD / arrows, or click the map |
-| Call | `m` mic, `c` camera, `v` share, `h` hand, `l` leave
+| Call | `m` mic, `c` camera, `v` share, `h` hand, `l` leave (terminal) or the red button (window): back to your desk, or a free spot near it if someone is there |
+| Esc in a call | makes a maximized meeting small, then asks to leave (Enter: yes, Esc: stay) |
 | Record | `R` (needs `ffmpeg`; transcribed with whisper.cpp if installed) |
 | Noise cancellation | `N`; strength and a mic test in the profile |
 | Settings | `u` |

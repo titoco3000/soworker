@@ -90,7 +90,10 @@ pub fn draw(f: &mut Frame, t: &Tui) {
     footer(f, t, a.footer);
     match t.modal {
         Modal::Logout => dialog(f, " Log out? ", &["This forgets your saved sign-in on this computer.", "", "y: log out    n: cancel"]),
-        Modal::Leave => dialog(f, " Leave the meeting? ", &["Walking out of this area leaves the call.", "", "y: leave    n: stay"]),
+        Modal::Leave => {
+            let [l1, l2] = t.st.confirm_leave.unwrap_or(crate::app::LeaveAsk::ToDesk).lines();
+            dialog(f, " Leave the meeting? ", &[l1, l2, "", "y / Enter: leave    n / Esc: stay"])
+        }
         Modal::Help => dialog(f, " Keys ", HELP),
         Modal::Profile => profile(f, t, a.profile.unwrap_or_else(|| centred(f.area(), PROFILE_W, PROFILE_H))),
         Modal::None => {
@@ -108,7 +111,7 @@ const HELP: &[&str] = &[
     "Walk        WASD / arrows, or click the map (Shift+click: teleport)",
     "Zoom        + / -  (or the mouse wheel over the map)",
     "People      Tab to focus, up/down, Enter opens Join / Wave / Message",
-    "Call        m mic   c camera   v share screen   h raise hand   l leave   Space talk   N noise cancellation   D low data",
+    "Call        m mic   c camera   v share screen   h raise hand   l leave (to your desk; Esc asks first)   Space talk   N noise cancellation   D low data",
     "Record      R start / stop recording the call (video, sound and transcript, in ~/Videos/SoWorker)",
     "Video       n next picture   V open the video window",
     "Chat        t open and type, T close, Tab switches between chats, Esc leaves the input",

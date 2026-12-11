@@ -65,7 +65,8 @@ pub struct CallUi {
     pub peer_muted: std::collections::HashSet<String>,
     /// Who is in the LiveKit room right now (None until the room reports); the tiles follow this, not the gaia roster.
     pub peers: Option<Vec<(String, String)>>,
-    /// A call we left on purpose: ignore further tokens for this room until the server moves us elsewhere.
+    /// A call we left on purpose: ignore further tokens for this room until the server moves us elsewhere
+    /// or we walk into a meeting area again.
     pub ignore_room: Option<String>,
     pub tiles: Vec<Tile>,
     pub speakers: std::collections::HashSet<String>,
@@ -82,11 +83,40 @@ pub struct CallUi {
     /// that meeting: when to try again (`now` seconds), and how many tries in a row so far (for the back-off).
     pub rejoin_at: Option<f64>,
     pub drops: u32,
+    /// Someone else was in this LiveKit room at some point, and since when nobody is (they all left): gaia may keep a
+    /// meeting with only us in it, so after `ALONE_GRACE` seconds we leave the call ourselves.
+    pub had_peers: bool,
+    pub alone_since: Option<f64>,
+    /// `ignore_room` is set because everyone else left (not because we walked out): a gaia event that shows others in
+    /// the meeting again, or no meeting, lifts it.
+    pub left_alone: bool,
 }
 
-/// A walk out of the meeting area waiting for the user's yes: the click target and whether it was a teleport.
+/// How long we stay in a call after the last other person left it.
+const ALONE_GRACE: f64 = 20.0;
+
+/// How far apart two avatars stand when we walk up to someone: they are drawn 80 units wide, and a walk may end up to 12
+/// units short of its goal.
+const APART: f32 = 110.0;
+
+/// What waits for the user's yes in the "leave the meeting?" dialog.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LeaveAsk(pub Option<(f32, f32, bool)>);
+pub enum LeaveAsk {
+    /// A walk out of the meeting area: the click target and whether it was a teleport (None: with the keys).
+    WalkOut(Option<(f32, f32, bool)>),
+    /// Esc: the same as the leave button.
+    ToDesk,
+}
+
+impl LeaveAsk {
+    /// The dialog's text.
+    pub fn lines(self) -> [&'static str; 2] {
+        match self {
+            LeaveAsk::WalkOut(_) => ["You are in a call in this area.", "Walking out of it leaves the call."],
+            LeaveAsk::ToDesk => ["This leaves the call and walks you to your desk,", "or to a free spot near it if someone is there."],
+        }
+    }
+}
 
 /// What the system draws over the window's edges (window pixels): status bar, navigation bar, display cutout, and the
 /// soft keyboard (`ime`, from the bottom). Zero on the desktop.
@@ -502,6 +532,15 @@ impl State {
                 });
                 let before = self.cluster.as_ref().map(|c| c.conversation_id.clone());
                 self.cluster = c;
+                if self.call.left_alone && self.cluster.as_ref().is_none_or(|c| c.users.len() > 1) {
+                    // someone is back (or the meeting is gone): the room we left for being alone is fine to join again
+                    self.call.left_alone = false;
+                    self.call.ignore_room = None;
+                }
+                if self.cluster.is_none() && self.cur_zone_id.is_none() && self.left_zone.is_none() {
+                    // a call outside the meeting areas that we left, and have now walked away from: going back is a new visit
+                    self.call.ignore_room = None;
+                }
                 self.sync_call();
                 let after = self.cluster.as_ref().map(|c| c.conversation_id.clone());
                 if after != before && after.is_some() && self.chat.open && self.chat.tab == crate::chatstate::Tab::Area {
@@ -513,10 +552,10 @@ impl State {
         }
     }
 
-    /// If the saved position is off the map (or inside a wall), move to the room's spawn point.
+    /// If the saved position is off the map, move to the room's spawn point.
     fn check_spawn(&mut self) {
         let Some(me) = self.users.get(&self.me_id) else { return };
-        if self.world.blocked(me.x, me.y) {
+        if self.world.void(me.x, me.y) {
             self.respawn();
         }
     }
@@ -552,7 +591,7 @@ impl State {
             return;
         }
         if self.leaves_zone(wx, wy) && self.world.floors.contains(&(tile(wx), tile(wy))) {
-            return self.ask_leave(Some((wx, wy, shift)));
+            return self.ask_leave(LeaveAsk::WalkOut(Some((wx, wy, shift))));
         }
         if shift {
             return self.teleport(wx, wy);
@@ -573,10 +612,59 @@ impl State {
         self.dirty = true;
     }
 
-    /// Where our desk in this room is, once the desks and who owns them are known.
+    /// Where to stand at our desk in this room, once the desks and who owns them are known: the middle of the table's
+    /// area (the desk's own spot is at a corner of it), or the desk's spot when it is in no area.
     pub fn my_desk(&self) -> Option<(f32, f32)> {
         let owners = self.desk_owners.as_ref()?;
-        owners.iter().find(|d| d.owner == self.me_id && d.room == self.room_def).and_then(|d| self.desks.get(&d.desk)).copied()
+        let (x, y) = owners.iter().find(|d| d.owner == self.me_id && d.room == self.room_def).and_then(|d| self.desks.get(&d.desk)).copied()?;
+        Some(self.world.zone_at(x, y).map_or((x, y), |z| (z.x, z.y)))
+    }
+
+    /// `at` itself when nobody is there, else the spot beside it closest to us: not touching anyone, in the same meeting
+    /// area, with no wall in between. With no room beside it: the closest free spot in the area, and in a packed area the
+    /// one with the most room around it (the call needs us inside, even if that means touching someone).
+    pub fn spot_by(&self, at: (f32, f32)) -> Option<(f32, f32)> {
+        let touches = |p: (f32, f32)| self.users.values().any(|u| u.id != self.me_id && (u.tx - p.0).hypot(u.ty - p.1) < APART);
+        if !touches(at) {
+            return Some(at);
+        }
+        let zone = |p: (f32, f32)| self.world.zone_at(p.0, p.1).map(|z| z.id.as_str());
+        let here = self.me().map_or(at, |m| (m.x, m.y));
+        let from_here = |p: &(f32, f32)| (p.0 - here.0).hypot(p.1 - here.1);
+        let beside = [1.02, 1.5, 2.0, 3.0].iter().find_map(|k| {
+            (0..24)
+                .map(|i| (i as f32 * std::f32::consts::TAU / 24.0).sin_cos())
+                .map(|(s, c)| (at.0 + c * APART * k, at.1 + s * APART * k))
+                .filter(|&p| !self.world.blocked(p.0, p.1) && !touches(p) && zone(p) == zone(at))
+                .filter(|&p| {
+                    let end = self.world.step(at, p.0 - at.0, p.1 - at.1);
+                    (end.0 - p.0).hypot(end.1 - p.1) < 1.0
+                })
+                .min_by(|a, b| from_here(a).total_cmp(&from_here(b)))
+        });
+        if beside.is_some() {
+            return beside;
+        }
+        let Some(z) = self.world.zone_at(at.0, at.1) else { return self.world.nearest(at, |p| !touches(p)) };
+        // how much room there is around a point, up to not touching anyone; then how close it is
+        let room = |p: (f32, f32)| self.users.values().filter(|u| u.id != self.me_id).map(|u| (u.tx - p.0).hypot(u.ty - p.1)).fold(APART, f32::min);
+        const N: i32 = 12;
+        let (hx, hy) = (z.sx * crate::world::ZK / N as f32, z.sy * crate::world::ZK / N as f32);
+        let mut spots: Vec<(f32, f32)> = (1 - N..N)
+            .flat_map(|i| (1 - N..N).map(move |j| (i, j)))
+            .map(|(i, j)| (z.x + i as f32 * hx, z.y + j as f32 * hy))
+            .filter(|&p| !self.world.blocked(p.0, p.1) && zone(p) == zone(at))
+            .collect();
+        let from_at = |p: (f32, f32)| (p.0 - at.0).hypot(p.1 - at.1);
+        spots.sort_by(|&a, &b| room(b).total_cmp(&room(a)).then(from_at(a).total_cmp(&from_at(b))));
+        spots.into_iter().take(8).find(|&p| self.world.find_path(here, p).is_some())
+    }
+
+    /// A click on the map. On someone's avatar it walks up to them, not onto them.
+    pub fn click_map(&mut self, wx: f32, wy: f32, shift: bool, now: f64) {
+        let who = self.users.values().find(|u| u.id != self.me_id && (u.x - wx).hypot(u.y - wy) < 40.0).map(|u| (u.tx, u.ty));
+        let (x, y) = who.filter(|_| !shift).and_then(|p| self.spot_by(p)).unwrap_or((wx, wy));
+        self.click(x, y, shift, now);
     }
 
     /// We have a desk in this room and are not standing at it (the desk button is worth showing).
@@ -598,9 +686,10 @@ impl State {
 
     /// Walk to the desk assigned to us in this room (Ctrl+D), the way SoWork's own client does: an ordinary walk.
     pub fn go_to_desk(&mut self, now: f64) {
-        let Some(owners) = &self.desk_owners else { return self.say("Still looking up the desks, try again in a moment", now) };
-        let mine = owners.iter().find(|d| d.owner == self.me_id && d.room == self.room_def).and_then(|d| self.desks.get(&d.desk)).copied();
-        match mine {
+        if self.desk_owners.is_none() {
+            return self.say("Still looking up the desks, try again in a moment", now);
+        }
+        match self.my_desk().map(|d| self.spot_by(d).unwrap_or(d)) {
             Some((x, y)) => {
                 self.say("Walking to your desk", now);
                 self.click(x, y, false, now);
@@ -673,8 +762,7 @@ impl State {
             return;
         }
         let Some(owners) = &self.desk_owners else { return };
-        let mine: Vec<&crate::desks::Desk> = owners.iter().filter(|d| d.owner == self.me_id).collect();
-        if mine.is_empty() {
+        if !owners.iter().any(|d| d.owner == self.me_id) {
             self.desk_at_start = false;
             return;
         }
@@ -688,7 +776,7 @@ impl State {
         }
         let (Some(me), false) = (self.me(), self.room_def.is_empty()) else { return };
         let here = (me.x, me.y);
-        let Some(&desk) = mine.iter().find(|d| d.room == self.room_def).and_then(|d| self.desks.get(&d.desk)) else {
+        let Some(desk) = self.my_desk() else {
             if self.desks.is_empty() {
                 return; // this room's desks have not arrived yet
             }
@@ -700,6 +788,7 @@ impl State {
             self.desk_at_start = false;
             return;
         }
+        let desk = self.spot_by(desk).unwrap_or(desk);
         match self.world.find_path(here, desk) {
             Some((p, goal)) => {
                 eprintln!("[{now:6.1}] desk: walking from {here:?} to {desk:?} ({} waypoints, map {floors} tiles)", p.len());
@@ -849,7 +938,6 @@ impl State {
         match hit {
             Hit::Ctl(Ctl::FullToggle) => self.dock.full = !self.dock.full,
             Hit::Ctl(Ctl::Chat) => self.reveal_chat(),
-            Hit::Ctl(Ctl::Desk) => self.go_to_desk(now),
             Hit::Ctl(Ctl::Mic) => self.toggle_mic(),
             Hit::Ctl(Ctl::Cam) => self.toggle_cam(now),
             Hit::Ctl(Ctl::Share) => self.toggle_share(),
@@ -857,7 +945,7 @@ impl State {
             Hit::Ctl(Ctl::LowData) => self.toggle_low_data(now),
             Hit::Ctl(Ctl::Hand) => self.toggle_hand(now),
             Hit::Ctl(Ctl::Record) => self.toggle_record(now),
-            Hit::Ctl(Ctl::Leave) => self.leave_meeting(),
+            Hit::Ctl(Ctl::Leave) => self.leave_to_desk(now),
             Hit::TileBtn(_, TileBtn::Fullscreen) => self.dock.tile_full = !self.dock.tile_full,
             Hit::TileBtn(id, TileBtn::Pin) => {
                 self.dock.tile_full = false;
@@ -960,8 +1048,9 @@ impl State {
     }
 
     /// Leaving = tell the server we are in no zone, drop the call, and do not rejoin until we walk out and back.
-    fn leave_meeting(&mut self) {
+    pub fn leave_meeting(&mut self) {
         self.call.ignore_room = self.call.want.clone().or_else(|| self.call.joined.clone());
+        self.call.left_alone = false;
         self.call.want = None;
         self.call.rejoin_at = None;
         self.media_out.push(MediaCmd::Leave);
@@ -981,20 +1070,67 @@ impl State {
         self.in_meeting() && self.world.zone_at(x, y).map(|z| &z.id) != self.cur_zone_id.as_ref()
     }
 
-    fn ask_leave(&mut self, dest: Option<(f32, f32, bool)>) {
-        self.confirm_leave = Some(LeaveAsk(dest));
+    /// The leave button: leave the call and walk to our desk, or to the free spot closest to it when someone is there
+    /// (closest to where we are when we have no desk in this room).
+    pub fn leave_to_desk(&mut self, now: f64) {
+        self.leave_meeting();
+        self.path = None;
+        self.dirty = true;
+        let Some(here) = self.me().map(|m| (m.x, m.y)) else { return };
+        let desk = self.my_desk();
+        if let Some(d) = desk.filter(|&d| self.is_free(d)) {
+            if !self.at_desk(d, here) {
+                self.say("Walking to your desk", now);
+                self.click(d.0, d.1, false, now);
+            }
+            return;
+        }
+        if desk.is_none() && self.is_free(here) {
+            return;
+        }
+        match self.world.nearest(desk.unwrap_or(here), |p| self.is_free(p)) {
+            Some((x, y)) => {
+                self.say(if desk.is_some() { "Someone is at your desk: walking to a free spot near it" } else { "Walking to a free spot" }, now);
+                self.click(x, y, false, now);
+            }
+            None => self.say("No free spot to walk to", now),
+        }
+    }
+
+    /// Nobody else is here: not in the meeting area this point is in, or, outside of one, not next to it.
+    fn is_free(&self, (x, y): (f32, f32)) -> bool {
+        let zone = self.world.zone_at(x, y).map(|z| z.id.as_str());
+        !self.users.values().filter(|u| u.id != self.me_id).any(|u| match zone {
+            Some(z) => u.zone.as_deref() == Some(z) || self.world.zone_at(u.tx, u.ty).is_some_and(|o| o.id == z),
+            None => (u.tx - x).hypot(u.ty - y) < 1.5 * T,
+        })
+    }
+
+    /// Esc: close the innermost thing open or make the meeting small; with nothing left, ask to leave the meeting.
+    pub fn escape(&mut self, now: f64) {
+        if !self.back(now) && crate::meeting::visible(self) {
+            self.ask_leave(LeaveAsk::ToDesk);
+        }
+    }
+
+    fn ask_leave(&mut self, ask: LeaveAsk) {
+        self.confirm_leave = Some(ask);
         self.keys = Keys::default();
         self.dirty = true;
     }
 
     /// The leave dialog's buttons. Yes leaves the call and carries on to where the user was heading.
     pub fn leave_choice(&mut self, confirm: bool, now: f64) {
-        let Some(LeaveAsk(dest)) = self.confirm_leave.take() else { return };
+        let Some(ask) = self.confirm_leave.take() else { return };
         self.keys = Keys::default(); // a key still held would ask again at once
-        if confirm {
-            self.leave_meeting();
-            if let Some((x, y, shift)) = dest {
-                self.click(x, y, shift, now);
+        match ask {
+            _ if !confirm => {}
+            LeaveAsk::ToDesk => self.leave_to_desk(now),
+            LeaveAsk::WalkOut(dest) => {
+                self.leave_meeting();
+                if let Some((x, y, shift)) = dest {
+                    self.click(x, y, shift, now);
+                }
             }
         }
         self.dirty = true;
@@ -1202,6 +1338,8 @@ impl State {
                 self.call.talking_since = None;
                 self.call.recording = None;
                 self.call.peers = None;
+                self.call.had_peers = false;
+                self.call.alone_since = None;
                 self.cam_paused = false;
                 self.dock.pinned = None;
                 self.dock.tile_full = false;
@@ -1256,7 +1394,16 @@ impl State {
                     self.say(format!("{who} asked you to mute"), now);
                 }
             }
-            MediaEvent::Peers(p) => self.call.peers = Some(p),
+            MediaEvent::Peers(p) => {
+                if !p.is_empty() {
+                    self.call.had_peers = true;
+                    self.call.alone_since = None;
+                } else if self.call.had_peers && self.call.alone_since.is_none() {
+                    eprintln!("[{now:6.1}] everyone else left the call: leaving it in {ALONE_GRACE:.0}s unless someone joins");
+                    self.call.alone_since = Some(now);
+                }
+                self.call.peers = Some(p);
+            }
             MediaEvent::HandSetBy { from, raised } => {
                 // like SoWork's client: the message says what our hand should be, and we set it ourselves
                 if raised != self.call.hand.is_some() {
@@ -1362,7 +1509,7 @@ impl State {
             self.sidebar.open = None;
         } else if self.dock.tile_full {
             self.dock.tile_full = false;
-        } else if self.dock.full && !self.sidebar.mobile {
+        } else if self.dock.full && !self.sidebar.mobile && crate::meeting::visible(self) {
             self.dock.full = false;
         } else if self.sidebar.mobile && self.sidebar.view != View::Main {
             self.sidebar.view = View::Main;
@@ -1403,6 +1550,7 @@ impl State {
             || self.profile.as_ref().is_some_and(|p| p.meter.is_some()) // the level meter moves
             || (self.call.hand.is_some() && self.call.talking_since.is_some()) // the hand may go down in a moment
             || self.call.rejoin_at.is_some() // a dropped call is joined again in a moment
+            || self.call.alone_since.is_some() // a call nobody else is in is left in a moment
             || k.up || k.down || k.left || k.right
             || self.users.values().any(|u| u.id != self.me_id && (u.tx - u.x).hypot(u.ty - u.y) > 0.5)
     }
@@ -1414,6 +1562,16 @@ impl State {
             self.call.rejoin_at = None;
             eprintln!("[{now:6.1}] rejoining the call");
             self.sync_call();
+        }
+        if self.call.joined.is_some() && self.call.alone_since.is_some_and(|t| now - t >= ALONE_GRACE) {
+            eprintln!("[{now:6.1}] alone in the call: leaving it");
+            self.call.alone_since = None;
+            self.call.ignore_room = self.call.joined.clone();
+            self.call.left_alone = true;
+            self.call.want = None;
+            self.call.rejoin_at = None;
+            self.media_out.push(MediaCmd::Leave);
+            self.say("everyone else left: call closed", now);
         }
         if self.world.rebuild_if_dirty() {
             self.check_spawn();
@@ -1484,7 +1642,7 @@ impl State {
                     // the step would take us out of the meeting area: stay, and ask
                     (p, want) = (before, false);
                     self.path = None;
-                    self.ask_leave(None);
+                    self.ask_leave(LeaveAsk::WalkOut(None));
                 }
                 if self.path.is_some() {
                     self.stuck = if (p.0 - before.0).hypot(p.1 - before.1) < len * 0.2 { self.stuck + dt } else { 0.0 };
@@ -1518,6 +1676,11 @@ impl State {
                 let first = self.cur_zone.is_none();
                 self.cur_zone = Some(z.clone());
                 self.cur_zone_id = z.clone();
+                if z.is_some() {
+                    // a new visit: the meeting we left here before has the same room, and is fine to join again
+                    self.call.ignore_room = None;
+                    self.call.left_alone = false;
+                }
                 if !first || z.is_some() {
                     self.zone_sent += 1;
                     eprintln!("[{now:6.1}] zone -> {:?}{}", z, if self.dry { "  (dry run: NOT sent)" } else { "" });
@@ -1705,7 +1868,7 @@ mod tests {
         assert!(st.back(0.0) && !st.dock.tile_full, "a fullscreen tile");
         assert!(st.back(0.0) && st.sidebar.view == View::Main, "back to the office");
         assert!(!st.back(0.0), "nothing left: the app goes to the background");
-        st.confirm_leave = Some(LeaveAsk(None));
+        st.confirm_leave = Some(LeaveAsk::WalkOut(None));
         assert!(st.back(0.0) && st.confirm_leave.is_none(), "the leave question");
     }
 
@@ -1807,6 +1970,276 @@ mod tests {
         st.leave_meeting();
         st.apply_media(MediaEvent::Left, 24.5);
         assert!(st.call.rejoin_at.is_none());
+    }
+
+    /// In a call in the area "m" at tile (1,1), with our desk in the area "d" at (7,7).
+    fn in_a_call_away_from_the_desk() -> State {
+        let zone = |id: &str, i: f32| crate::world::Zone { id: id.into(), x: i * T, y: i * T, sx: 1.5 * T / 1.1, sy: 1.5 * T / 1.1, meeting: true, name: None };
+        let mut st = open_floor((1.5 * T, 1.5 * T));
+        st.desk_at_start = false;
+        st.world.zones = vec![zone("d", 7.5), zone("m", 1.5)];
+        st.apply(Net::Desks { definition: "R1".into(), desks: vec![("d1".into(), 7.5 * T, 7.5 * T)] }, 0.0);
+        st.apply(Net::DeskOwners(vec![Desk { room: "R1".into(), desk: "d1".into(), owner: "me".into() }]), 0.0);
+        st.update(0.0, 0.0);
+        st.call.want = Some("RM".into());
+        st.apply_media(MediaEvent::Joined("RM".into()), 0.0);
+        st.media_out.clear();
+        st
+    }
+
+    fn put(st: &mut State, id: &str, i: f32, j: f32) {
+        st.users.insert(id.into(), Avatar { id: id.into(), x: i * T, y: j * T, tx: i * T, ty: j * T, ..Default::default() });
+    }
+
+    #[test]
+    fn walks_to_the_middle_of_our_table() {
+        let mut st = in_a_call_away_from_the_desk();
+        st.leave_meeting();
+        st.desks.insert("d1".into(), (6.3 * T, 6.3 * T)); // the desk's own spot: the area's top left corner
+        st.go_to_desk(0.0);
+        assert_eq!(st.path_goal, (7.5 * T, 7.5 * T));
+        // someone stands in the middle: beside them
+        put(&mut st, "ana", 7.5, 7.5);
+        st.go_to_desk(0.0);
+        let d = (st.path_goal.0 - 7.5 * T).hypot(st.path_goal.1 - 7.5 * T);
+        assert!((APART..1.1 * APART).contains(&d), "{d}");
+    }
+
+    #[test]
+    fn joining_someone_stops_beside_them() {
+        use crate::directory::{join_target, zone_key};
+        let mut st = in_a_call_away_from_the_desk();
+        let near = |p: (f32, f32), i: f32, j: f32| (p.0 - i * T).hypot(p.1 - j * T);
+        // in the open: on our side of them
+        st.world.walls.clear();
+        put(&mut st, "kury", 4.5, 1.5);
+        let (p, _) = join_target(&st, "kury").unwrap();
+        assert!((APART..1.1 * APART).contains(&near(p, 4.5, 1.5)) && p.0 < 4.5 * T, "{p:?}");
+        // a wall on that side: not behind it
+        st.world.walls.insert((4, 1), 8); // west
+        let (p, _) = join_target(&st, "kury").unwrap();
+        assert!(near(p, 4.5, 1.5) >= APART && p.0 > 4.0 * T, "{p:?}");
+        // in a meeting area, near its edge: inside the area, next to them and clear of the others
+        put(&mut st, "ana", 6.2, 7.5);
+        put(&mut st, "bo", 6.8, 7.0);
+        let (p, _) = join_target(&st, "ana").unwrap();
+        assert_eq!(st.world.zone_at(p.0, p.1).map(|z| z.id.as_str()), Some("d"));
+        assert!((APART..2.1 * APART).contains(&near(p, 6.2, 7.5)) && near(p, 6.8, 7.0) >= APART, "{p:?}");
+        // joining the meeting itself: its middle, unless someone is there
+        assert_eq!(join_target(&st, &zone_key("d")).unwrap().0, (7.5 * T, 7.5 * T));
+        put(&mut st, "bo", 7.5, 7.5);
+        assert!(near(join_target(&st, &zone_key("d")).unwrap().0, 7.5, 7.5) >= APART);
+        // a click on an avatar on the map, too
+        st.leave_meeting();
+        st.click_map(7.5 * T + 10.0, 7.5 * T, false, 0.0);
+        assert!(near(st.path_goal, 7.5, 7.5) >= APART);
+    }
+
+    #[test]
+    fn joining_a_packed_meeting_still_ends_inside_it() {
+        use crate::directory::{join_target, zone_key};
+        let mut st = in_a_call_away_from_the_desk();
+        let gap = |st: &State, p: (f32, f32)| st.users.values().filter(|u| u.id != "me").map(|u| (u.x - p.0).hypot(u.y - p.1)).fold(f32::MAX, f32::min);
+        let inside = |st: &State, p: (f32, f32)| st.world.zone_at(p.0, p.1).is_some_and(|z| z.id == "d");
+        // people all over the area (6..9 tiles) but for its bottom right corner, far from the one we join
+        let steps = || (0..7).flat_map(|i| (0..7).map(move |j| (i, j)));
+        for (i, j) in steps().filter(|&(i, j)| i < 5 || j < 5) {
+            put(&mut st, &format!("u{i}{j}"), 6.1 + i as f32 * 0.45, 6.1 + j as f32 * 0.45);
+        }
+        let (p, _) = join_target(&st, "u00").unwrap();
+        assert!(inside(&st, p) && gap(&st, p) >= APART, "{p:?} {}", gap(&st, p));
+        // not even that corner: inside all the same, between people and not on top of one
+        for (i, j) in steps() {
+            put(&mut st, &format!("u{i}{j}"), 6.1 + i as f32 * 0.45, 6.1 + j as f32 * 0.45);
+        }
+        for key in ["u00".to_string(), zone_key("d")] {
+            let (p, _) = join_target(&st, &key).unwrap();
+            assert!(inside(&st, p) && gap(&st, p) > 50.0, "{p:?} {}", gap(&st, p));
+        }
+    }
+
+    #[test]
+    fn a_call_in_the_hallway_can_be_left_and_joined_again() {
+        use crate::meeting::{Ctl, Hit};
+        use crate::proto::{ClusterInfo, LkToken};
+        let mut st = open_floor((4.5 * T, 1.5 * T));
+        st.desk_at_start = false;
+        put(&mut st, "kury", 5.1, 1.5);
+        st.update(0.0, 0.0);
+        let call = || Net::Cluster(Some(ClusterInfo {
+            id: "c".into(),
+            conversation_id: "conv".into(),
+            users: vec![("me".into(), "Me".into()), ("kury".into(), "Kury".into())],
+            token: Some(LkToken { token: "t".into(), api_host: "lk.example".into(), room_id: "RM".into() }),
+            unsupported: None,
+        }));
+        let joins = |st: &mut State| st.media_out.drain(..).filter(|c| matches!(c, MediaCmd::Join { .. })).count();
+        st.apply(call(), 1.0);
+        assert_eq!(joins(&mut st), 1, "gaia says there is a call: no meeting area needed");
+        st.apply_media(MediaEvent::Joined("RM".into()), 1.5);
+        st.dock_press(Hit::Ctl(Ctl::Leave), 2.0);
+        st.apply_media(MediaEvent::Left, 2.1);
+        assert!(st.path.is_some(), "walks away from them");
+        st.apply(call(), 2.2);
+        assert_eq!(joins(&mut st), 0, "still next to them: stays out");
+        st.apply(Net::Cluster(None), 4.0);
+        st.apply(call(), 9.0);
+        assert_eq!(joins(&mut st), 1, "back again");
+    }
+
+    #[test]
+    fn leaving_walks_to_the_desk_or_to_a_free_spot_near_it() {
+        use crate::meeting::{Ctl, Hit};
+        let leave = |st: &mut State| {
+            st.dock_press(Hit::Ctl(Ctl::Leave), 1.0);
+            assert!(st.confirm_leave.is_none(), "the button does not ask");
+            assert_eq!(st.media_out.iter().filter(|c| matches!(c, MediaCmd::Leave)).count(), 1);
+            st.apply_media(MediaEvent::Left, 1.0);
+        };
+        let mut st = in_a_call_away_from_the_desk();
+        put(&mut st, "kury", 1.5, 2.5); // in the meeting we leave
+        leave(&mut st);
+        assert_eq!(st.path_goal, (7.5 * T, 7.5 * T));
+        for k in 0..600 {
+            st.update(0.016, 1.0 + k as f64 * 0.016);
+        }
+        assert_eq!(st.cur_zone_id.as_deref(), Some("d"), "it gets there");
+
+        // someone in the desk's area, though not on its spot: the closest tile outside it
+        let mut st = in_a_call_away_from_the_desk();
+        put(&mut st, "ana", 8.5, 8.5);
+        leave(&mut st);
+        let g = st.path_goal;
+        assert!(st.path.is_some() && st.world.zone_at(g.0, g.1).is_none(), "{g:?}");
+        assert!((g.0 - 7.5 * T).hypot(g.1 - 7.5 * T) < 2.1 * T, "{g:?}");
+        // that spot is taken as well: another one
+        let mut st = in_a_call_away_from_the_desk();
+        put(&mut st, "ana", 8.5, 8.5);
+        put(&mut st, "bo", g.0 / T, g.1 / T);
+        leave(&mut st);
+        assert!(st.path.is_some() && (st.path_goal.0 - g.0).hypot(st.path_goal.1 - g.1) >= 1.5 * T);
+
+        // no desk here: out of the occupied area
+        let mut st = in_a_call_away_from_the_desk();
+        st.desks.clear();
+        put(&mut st, "kury", 1.5, 2.5);
+        leave(&mut st);
+        assert!(st.path.is_some() && st.world.zone_at(st.path_goal.0, st.path_goal.1).is_none());
+    }
+
+    #[test]
+    fn esc_makes_the_meeting_small_then_asks_to_leave() {
+        let mut st = in_a_call_away_from_the_desk();
+        st.dock.full = true;
+        st.escape(0.0);
+        assert!(!st.dock.full && st.confirm_leave.is_none(), "small first");
+        st.escape(0.0);
+        assert_eq!(st.confirm_leave, Some(LeaveAsk::ToDesk));
+        st.escape(0.0);
+        assert!(st.confirm_leave.is_none() && st.call.joined.is_some() && st.media_out.is_empty(), "esc again: stay");
+        st.escape(0.0);
+        st.leave_choice(true, 0.0); // enter
+        assert!(st.media_out.iter().any(|c| matches!(c, MediaCmd::Leave)));
+        assert_eq!(st.path_goal, (7.5 * T, 7.5 * T));
+
+        // not in a meeting: nothing to ask
+        let mut st = State::new("me", true);
+        st.escape(0.0);
+        assert!(st.confirm_leave.is_none());
+    }
+
+    #[test]
+    fn walking_back_into_a_meeting_we_left_joins_it_again() {
+        use crate::proto::{ClusterInfo, LkToken};
+        let zone = |id: &str, x: f32| crate::world::Zone { id: id.into(), x: x * T, y: 6.5 * T, sx: T, sy: T, meeting: true, name: None };
+        let mut st = open_floor((6.5 * T, 6.5 * T));
+        st.world.zones = vec![zone("a", 6.5), zone("b", 20.5)];
+        // gaia sends the meeting without a token; the token comes over REST, with the same room on every visit
+        let meet = |st: &mut State, now: f64| {
+            st.apply(Net::Cluster(Some(ClusterInfo {
+                id: "c".into(),
+                conversation_id: "conv".into(),
+                users: ["me", "kury"].iter().map(|u| (u.to_string(), u.to_string())).collect(),
+                token: None,
+                unsupported: None,
+            })), now);
+            st.apply(Net::ClusterToken { conversation_id: "conv".into(), token: LkToken { token: "t".into(), api_host: "lk.example".into(), room_id: "RM".into() } }, now);
+            st.media_out.drain(..).filter(|c| matches!(c, MediaCmd::Join { .. })).count()
+        };
+        st.update(0.0, 1.0);
+        assert_eq!(st.cur_zone_id.as_deref(), Some("a"));
+        assert_eq!(meet(&mut st, 1.0), 1);
+        st.apply_media(MediaEvent::Joined("RM".into()), 1.5);
+
+        // Leave, still standing there: stays out
+        st.leave_meeting();
+        st.apply_media(MediaEvent::Left, 2.0);
+        st.update(0.0, 2.0);
+        assert_eq!(st.cur_zone_id, None);
+        assert_eq!(meet(&mut st, 2.5), 0);
+
+        // over to another area with no call in it, and back
+        for (x, now) in [(20.5, 3.0), (6.5, 4.0)] {
+            let me = st.users.get_mut("me").unwrap();
+            (me.x, me.tx) = (x * T, x * T);
+            st.update(0.0, now);
+            st.apply(Net::Cluster(None), now);
+        }
+        assert_eq!(st.cur_zone_id.as_deref(), Some("a"));
+        assert_eq!(meet(&mut st, 5.0), 1);
+    }
+
+    #[test]
+    fn a_call_everyone_else_left_is_closed() {
+        use crate::proto::{ClusterInfo, LkToken};
+        let cluster = |users: &[&str]| Net::Cluster(Some(ClusterInfo {
+            id: "c".into(),
+            conversation_id: "conv".into(),
+            users: users.iter().map(|u| (u.to_string(), u.to_string())).collect(),
+            token: Some(LkToken { token: "t".into(), api_host: "lk.example".into(), room_id: "RM".into() }),
+            unsupported: None,
+        }));
+        let count = |st: &mut State, f: fn(&MediaCmd) -> bool| st.media_out.drain(..).filter(|c| f(c)).count();
+        let joins = |c: &MediaCmd| matches!(c, MediaCmd::Join { .. });
+        let leaves = |c: &MediaCmd| matches!(c, MediaCmd::Leave);
+        let peer = || vec![("kury".to_string(), "Kury".to_string())];
+
+        // alone from the start (we sat down in an empty meeting area): stay
+        let mut st = State::new("me", true);
+        st.apply(cluster(&["me"]), 0.0);
+        st.apply_media(MediaEvent::Joined("RM".into()), 0.5);
+        st.apply_media(MediaEvent::Peers(vec![]), 0.5);
+        st.media_out.clear();
+        st.update(0.0, 100.0);
+        assert_eq!(count(&mut st, leaves), 0);
+
+        // someone visits and goes; gaia says nothing
+        let mut st = State::new("me", true);
+        st.apply(cluster(&["me", "kury"]), 0.0);
+        st.apply_media(MediaEvent::Joined("RM".into()), 0.5);
+        st.apply_media(MediaEvent::Peers(peer()), 0.6);
+        st.apply_media(MediaEvent::Peers(vec![]), 10.0);
+        assert!(st.is_active());
+        st.media_out.clear();
+        st.update(0.0, 25.0);
+        assert_eq!(count(&mut st, leaves), 0, "not before the grace period");
+        // they come back in time: the timer stops
+        st.apply_media(MediaEvent::Peers(peer()), 26.0);
+        st.update(0.0, 40.0);
+        assert_eq!(count(&mut st, leaves), 0);
+        st.apply_media(MediaEvent::Peers(vec![]), 50.0);
+        st.update(0.0, 70.0);
+        assert_eq!(count(&mut st, leaves), 1, "twenty seconds alone");
+        st.apply_media(MediaEvent::Left, 70.1);
+        assert!(st.call.rejoin_at.is_none(), "not a drop");
+        assert!(!crate::meeting::visible(&st));
+
+        // the same stale meeting again: stays closed
+        st.apply(cluster(&["me"]), 80.0);
+        assert_eq!(count(&mut st, joins), 0);
+        // gaia shows someone with us again: back in
+        st.apply(cluster(&["me", "ana"]), 90.0);
+        assert_eq!(count(&mut st, joins), 1);
     }
 
     #[test]

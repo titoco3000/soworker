@@ -58,6 +58,7 @@ impl Default for Dock {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ctl {
+    /// Leave the call and walk back to our desk (`State::leave_to_desk`).
     Leave,
     NoiseCancel,
     /// Low-data mode: no camera sent or received.
@@ -68,8 +69,6 @@ pub enum Ctl {
     Record,
     Share,
     Chat,
-    /// Walk back to our desk (on a phone, in place of the chat toggle: the dock covers the map there).
-    Desk,
     FullToggle,
     Send,
 }
