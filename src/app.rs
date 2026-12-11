@@ -65,7 +65,8 @@ pub struct CallUi {
     pub peer_muted: std::collections::HashSet<String>,
     /// Who is in the LiveKit room right now (None until the room reports); the tiles follow this, not the gaia roster.
     pub peers: Option<Vec<(String, String)>>,
-    /// A call we left on purpose: ignore further tokens for this room until the server moves us elsewhere.
+    /// A call we left on purpose: ignore further tokens for this room until the server moves us elsewhere
+    /// or we walk into a meeting area again.
     pub ignore_room: Option<String>,
     pub tiles: Vec<Tile>,
     pub speakers: std::collections::HashSet<String>,
@@ -1556,6 +1557,11 @@ impl State {
                 let first = self.cur_zone.is_none();
                 self.cur_zone = Some(z.clone());
                 self.cur_zone_id = z.clone();
+                if z.is_some() {
+                    // a new visit: the meeting we left here before has the same room, and is fine to join again
+                    self.call.ignore_room = None;
+                    self.call.left_alone = false;
+                }
                 if !first || z.is_some() {
                     self.zone_sent += 1;
                     eprintln!("[{now:6.1}] zone -> {:?}{}", z, if self.dry { "  (dry run: NOT sent)" } else { "" });
@@ -1845,6 +1851,47 @@ mod tests {
         st.leave_meeting();
         st.apply_media(MediaEvent::Left, 24.5);
         assert!(st.call.rejoin_at.is_none());
+    }
+
+    #[test]
+    fn walking_back_into_a_meeting_we_left_joins_it_again() {
+        use crate::proto::{ClusterInfo, LkToken};
+        let zone = |id: &str, x: f32| crate::world::Zone { id: id.into(), x: x * T, y: 6.5 * T, sx: T, sy: T, meeting: true, name: None };
+        let mut st = open_floor((6.5 * T, 6.5 * T));
+        st.world.zones = vec![zone("a", 6.5), zone("b", 20.5)];
+        // gaia sends the meeting without a token; the token comes over REST, with the same room on every visit
+        let meet = |st: &mut State, now: f64| {
+            st.apply(Net::Cluster(Some(ClusterInfo {
+                id: "c".into(),
+                conversation_id: "conv".into(),
+                users: ["me", "kury"].iter().map(|u| (u.to_string(), u.to_string())).collect(),
+                token: None,
+                unsupported: None,
+            })), now);
+            st.apply(Net::ClusterToken { conversation_id: "conv".into(), token: LkToken { token: "t".into(), api_host: "lk.example".into(), room_id: "RM".into() } }, now);
+            st.media_out.drain(..).filter(|c| matches!(c, MediaCmd::Join { .. })).count()
+        };
+        st.update(0.0, 1.0);
+        assert_eq!(st.cur_zone_id.as_deref(), Some("a"));
+        assert_eq!(meet(&mut st, 1.0), 1);
+        st.apply_media(MediaEvent::Joined("RM".into()), 1.5);
+
+        // Leave, still standing there: stays out
+        st.leave_meeting();
+        st.apply_media(MediaEvent::Left, 2.0);
+        st.update(0.0, 2.0);
+        assert_eq!(st.cur_zone_id, None);
+        assert_eq!(meet(&mut st, 2.5), 0);
+
+        // over to another area with no call in it, and back
+        for (x, now) in [(20.5, 3.0), (6.5, 4.0)] {
+            let me = st.users.get_mut("me").unwrap();
+            (me.x, me.tx) = (x * T, x * T);
+            st.update(0.0, now);
+            st.apply(Net::Cluster(None), now);
+        }
+        assert_eq!(st.cur_zone_id.as_deref(), Some("a"));
+        assert_eq!(meet(&mut st, 5.0), 1);
     }
 
     #[test]
