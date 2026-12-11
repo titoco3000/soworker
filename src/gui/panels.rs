@@ -437,6 +437,20 @@ mod tests {
         st.toggle_profile();
         shot(&mut st, &mut text, 360, 700, "mobile-settings");
         st.profile = None;
+        // in a call: the dock small, at the narrowest desktop width too, maximized, and the question Esc asks
+        st.call.joined = Some("RM".into());
+        st.sidebar.open = None;
+        st.sidebar.view = View::Main;
+        shot(&mut st, &mut text, 1000, 700, "call");
+        shot(&mut st, &mut text, MOBILE_MAX as u32, 700, "call-narrow");
+        shot(&mut st, &mut text, 360, 700, "call-mobile");
+        st.dock.full = true;
+        shot(&mut st, &mut text, 1000, 700, "call-full");
+        st.dock.full = false;
+        st.escape(0.0);
+        shot(&mut st, &mut text, 1000, 700, "call-leave");
+        st.confirm_leave = None;
+        st.call.joined = None;
         st.pair_code = Some((code_for_shots(), f64::MAX));
         shot(&mut st, &mut text, 1000, 700, "desktop-pair-code");
     }

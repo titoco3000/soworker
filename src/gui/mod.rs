@@ -301,7 +301,7 @@ impl App {
             } else {
                 self.st.chat.focus = false; // a click on the map leaves the chat input
                 if let Some((wx, wy)) = self.st.to_world(self.cursor.0, self.cursor.1, sw, sh) {
-                    self.st.click(wx, wy, self.mods.shift_key(), now);
+                    self.st.click_map(wx, wy, self.mods.shift_key(), now);
                 }
             }
         }
@@ -819,6 +819,14 @@ impl ApplicationHandler<UserEvent> for App {
                 if cfg!(target_os = "android") && matches!(event.logical_key, Key::Named(NamedKey::MediaPlayPause | NamedKey::MediaPlay | NamedKey::MediaPause)) {
                     return;
                 }
+                // the leave question comes before anything behind it, the chat's input too; a held key answers only once
+                if self.st.confirm_leave.is_some() && matches!(event.logical_key, Key::Named(NamedKey::Escape | NamedKey::Enter)) {
+                    if down && !event.repeat {
+                        let now = self.now();
+                        self.st.leave_choice(event.logical_key == Key::Named(NamedKey::Enter), now);
+                    }
+                    return self.flush();
+                }
                 if self.st.chat.focus {
                     // typing into the chat: nothing here walks the avatar or toggles the mic
                     if down {
@@ -850,27 +858,9 @@ impl ApplicationHandler<UserEvent> for App {
                     Key::Named(NamedKey::ArrowDown) => k.down = down,
                     Key::Named(NamedKey::ArrowLeft) => k.left = down,
                     Key::Named(NamedKey::ArrowRight) => k.right = down,
-                    Key::Named(NamedKey::Escape) if down && self.st.dock.tile_full => {
-                        self.st.dock.tile_full = false;
-                        self.st.dirty = true;
-                    }
-                    Key::Named(NamedKey::Escape) if down && self.st.pair_code.is_some() => {
-                        self.st.pair_code = None;
-                        self.st.dirty = true;
-                    }
-                    Key::Named(NamedKey::Escape) if down && self.st.confirm_logout => self.st.logout_choice(false),
-                    Key::Named(NamedKey::Escape) if down && self.st.confirm_leave.is_some() => {
+                    Key::Named(NamedKey::Escape) if down && !event.repeat => {
                         let now = self.now();
-                        self.st.leave_choice(false, now);
-                    }
-                    Key::Named(NamedKey::Enter) if down && self.st.confirm_leave.is_some() => {
-                        let now = self.now();
-                        self.st.leave_choice(true, now);
-                    }
-                    Key::Named(NamedKey::Escape) if down && self.st.profile.is_some() => {
-                        let list_open = self.st.profile.as_ref().is_some_and(|p| p.open.is_some());
-                        let now = self.now();
-                        self.st.profile_act(if list_open { crate::profile::Act::Panel } else { crate::profile::Act::Close }, now);
+                        self.st.escape(now);
                     }
                     Key::Character(c) => match (c.to_lowercase().as_str(), down, event.repeat) {
                         ("d", true, false) if self.mods.control_key() => {

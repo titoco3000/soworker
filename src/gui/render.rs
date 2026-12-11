@@ -562,9 +562,9 @@ pub fn draw(st: &State, pm: &mut PixmapMut<'_>, text: &mut Text, cache: &mut Map
     #[cfg(not(target_os = "android"))]
     draw_pair_code(st, pm, text, now_ms as f64 / 1000.0);
     if st.confirm_logout || st.confirm_leave.is_some() {
-        let leave = st.confirm_leave.is_some();
-        let (title, l1, l2, yes) = if leave {
-            ("Leave the meeting?", "You are in a call in this area.", "Walking out of it leaves the call.", "Leave")
+        let (title, l1, l2, yes) = if let Some(ask) = st.confirm_leave {
+            let [l1, l2] = ask.lines();
+            ("Leave the meeting?", l1, l2, "Leave")
         } else {
             ("Log out?", "This forgets your saved sign-in on this computer.", "You will be taken back to the sign-in screen.", "Log out")
         };

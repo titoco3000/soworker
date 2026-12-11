@@ -257,10 +257,10 @@ impl State {
     }
 }
 
-/// Where Join walks to, and what to call it: a meeting's centre, or for a person the centre of the meeting they are
-/// in, else their spot on the map.
+/// Where Join walks to, and what to call it: a meeting's centre, or next to a person. Never onto someone. A person whose
+/// spot is not (yet) in the meeting they are said to be in: that meeting's centre.
 pub fn join_target(st: &State, key: &str) -> Option<((f32, f32), String)> {
-    let zone_centre = |z: &str| st.world.zones.iter().find(|w| w.id == z).map(|w| (w.x, w.y));
+    let zone_centre = |z: &str| st.world.zones.iter().find(|w| w.id == z).map(|w| (w.x, w.y)).map(|c| st.spot_by(c).unwrap_or(c));
     if let Some(z) = key.strip_prefix("zone:") {
         return zone_centre(z).map(|c| (c, zone_title(st, z)));
     }
@@ -268,7 +268,9 @@ pub fn join_target(st: &State, key: &str) -> Option<((f32, f32), String)> {
     if !p.online || p.me {
         return None;
     }
-    let at = p.zone.as_deref().and_then(zone_centre).or_else(|| st.users.get(key).map(|u| (u.x, u.y)))?;
+    let spot = st.users.get(key).map(|u| (u.tx, u.ty));
+    let there = |&(x, y): &(f32, f32)| p.zone.is_none() || st.world.zone_at(x, y).map(|z| &z.id) == p.zone.as_ref();
+    let at = spot.filter(there).and_then(|s| st.spot_by(s)).or_else(|| p.zone.as_deref().and_then(zone_centre)).or(spot)?;
     Some((at, p.name))
 }
 

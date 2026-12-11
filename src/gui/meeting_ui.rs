@@ -160,7 +160,7 @@ pub fn layout(st: &State, text: &mut Text, w: f32, h: f32) -> Option<Layout> {
         }
     }
 
-    // controls row: noise cancellation, low data, camera, mic, hand, share on the left; chat toggle on the right
+    // controls row: noise cancellation, low data, camera, mic, hand, share on the left; chat toggle and leave on the right
     let bh = 34.0 * u;
     let by = bar.y + 12.0 * u + 1.0 * u;
     let (fs, icon_sz, gp) = (14.0 * u, 14.0 * u, 6.0 * u);
@@ -171,7 +171,7 @@ pub fn layout(st: &State, text: &mut Text, w: f32, h: f32) -> Option<Layout> {
     // the label goes when the row would not fit
     let labelled = 12.0 * u + icon_sz + gp + text_w(text, share_label, fs) + 12.0 * u + 2.0;
     let chat_btn = 18.0 * u + 16.0 * u + 2.0;
-    let share_w = if 24.0 * u + 6.0 * (icon_w + 8.0 * u) + labelled + 8.0 * u + chat_btn > dw { icon_w } else { labelled };
+    let share_w = if 24.0 * u + 6.0 * (icon_w + 8.0 * u) + labelled + 2.0 * (8.0 * u + chat_btn) > dw { icon_w } else { labelled };
     // a phone has no screen to share, no recorder (whisper), and no noise cancellation (its own echo canceller and
     // noise suppression run instead)
     let row: &[(Ctl, f32)] = if cfg!(target_os = "android") {
@@ -179,18 +179,22 @@ pub fn layout(st: &State, text: &mut Text, w: f32, h: f32) -> Option<Layout> {
     } else {
         &[(Ctl::NoiseCancel, icon_w), (Ctl::LowData, icon_w), (Ctl::Cam, icon_w), (Ctl::Mic, icon_w), (Ctl::Hand, icon_w), (Ctl::Record, icon_w), (Ctl::Share, share_w)]
     };
+    // leave in the corner, the chat toggle next to it (not on a phone: the Chat tab has it)
+    let right: &[Ctl] = if f.mobile { &[Ctl::Leave] } else { &[Ctl::Leave, Ctl::Chat] };
+    // a narrow dock: thinner buttons, closer together, so they end before the ones on the right
+    let room = dw - 24.0 * u - right.len() as f32 * (chat_btn + 8.0 * u);
+    let n = row.len() as f32;
+    let tight = row.iter().map(|&(_, wd)| wd + 8.0 * u).sum::<f32>() - 8.0 * u > room;
+    let gap_x = if tight { 4.0 * u } else { 8.0 * u }; // gap-2
     for &(c, wd) in row {
+        let wd = if tight { wd.min((room - gap_x * (n - 1.0)) / n) } else { wd };
         controls.push((c, R { x, y: by, w: wd, h: bh }));
-        x += wd + 8.0 * u; // gap-2
+        x += wd + gap_x;
     }
-    // on a phone the dock covers the map, so the right-hand button takes us back to our desk instead of opening the
-    // chat (the Chat tab has it); at the desk already, or with none here, it leaves the meeting
-    let right = match (f.mobile, st.away_from_desk()) {
-        (false, _) => Ctl::Chat,
-        (true, true) => Ctl::Desk,
-        (true, false) => Ctl::Leave,
-    };
-    controls.push((right, R { x: dx + dw - 12.0 * u - chat_btn, y: bar.y + (bar_h - chat_btn) / 2.0, w: chat_btn, h: chat_btn }));
+    for (i, &c) in right.iter().enumerate() {
+        let x = dx + dw - 12.0 * u - chat_btn - i as f32 * (chat_btn + 8.0 * u);
+        controls.push((c, R { x, y: bar.y + (bar_h - chat_btn) / 2.0, w: chat_btn, h: chat_btn }));
+    }
 
     let (mut send_btn, mut input) = (None, None);
     if let Some(c) = chat_col {
@@ -471,7 +475,6 @@ pub fn draw(st: &State, pm: &mut PixmapMut<'_>, text: &mut Text, w: f32, h: f32)
                 !joined,
             ),
             Ctl::Chat => (icons::MESSAGE_CIRCLE, None, if st.chat.open { theme::BRAND } else { theme::INK_MUTED }, false),
-            Ctl::Desk => (icons::TABLE, None, theme::INK_MUTED, false),
             Ctl::Leave => (icons::PHONE_OFF, None, theme::DANGER, false),
             _ => continue,
         };
@@ -483,7 +486,7 @@ pub fn draw(st: &State, pm: &mut PixmapMut<'_>, text: &mut Text, w: f32, h: f32)
                 text.draw(pm, t, r.x + 12.0 * u + isz + 6.0 * u + 1.0, r.y + r.h / 2.0 + 5.0 * u, 14.0 * u, col, 0.0);
             }
             None => {
-                let sz = if matches!(c, Ctl::Chat | Ctl::Desk | Ctl::Leave) { 18.0 * u } else { isz };
+                let sz = if matches!(c, Ctl::Chat | Ctl::Leave) { 18.0 * u } else { isz };
                 icon::draw(pm, shapes, r.x + (r.w - sz) / 2.0, r.y + (r.h - sz) / 2.0, sz, col);
                 if *c == Ctl::Record && st.call.recording.is_some() {
                     let d = sz * 0.4; // the dot filled in while recording

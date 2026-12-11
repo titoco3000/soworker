@@ -409,6 +409,7 @@ impl Tui {
                 (Modal::Logout, KeyCode::Char('y') | KeyCode::Enter) => self.st.logout_choice(true),
                 (Modal::Logout, KeyCode::Char('n') | KeyCode::Esc) => self.st.logout_choice(false),
                 (Modal::Logout, _) => return,
+                (Modal::Leave, _) if k.kind == KeyEventKind::Repeat => return,
                 (Modal::Leave, KeyCode::Char('y') | KeyCode::Enter) => self.st.leave_choice(true, now),
                 (Modal::Leave, KeyCode::Char('n') | KeyCode::Esc) => self.st.leave_choice(false, now),
                 (Modal::Leave, _) => return,
@@ -566,7 +567,7 @@ impl Tui {
                 self.focus = Focus::People;
                 self.show_people = true;
             }
-            KeyCode::Esc => {}
+            KeyCode::Esc if k.kind == KeyEventKind::Press => st.escape(now), // not while held: it would answer its own question
             KeyCode::Char(c) => match c {
                 'q' => self.quit = true,
                 'm' => st.toggle_mic(),
@@ -666,7 +667,7 @@ impl Tui {
                     let g = view::Geo::new(&self.st, Rect { x: a.map.x + 1, y: a.map.y + 1, width: a.map.width.saturating_sub(2), height: a.map.height.saturating_sub(2) }, self.zoom);
                     let (wx, wy) = g.to_world(col, row);
                     self.st.chat.focus = false;
-                    self.st.click(wx, wy, m.modifiers.contains(KeyModifiers::SHIFT), now);
+                    self.st.click_map(wx, wy, m.modifiers.contains(KeyModifiers::SHIFT), now);
                 }
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {

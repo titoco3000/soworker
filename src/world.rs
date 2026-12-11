@@ -247,6 +247,29 @@ impl World {
         None
     }
 
+    /// The centre of the tile closest to `from` on foot for which `ok` says yes.
+    pub fn nearest(&self, from: (f32, f32), ok: impl Fn((f32, f32)) -> bool) -> Option<(f32, f32)> {
+        let start = (tile(from.0), tile(from.1));
+        let mut open = BinaryHeap::from([Reverse((0u32, start))]);
+        let mut seen = HashSet::new();
+        while let Some(Reverse((cost, cur))) = open.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            let centre = ((cur.0 as f32 + 0.5) * T, (cur.1 as f32 + 0.5) * T);
+            if self.floors.contains(&cur) && ok(centre) {
+                return Some(centre);
+            }
+            for (di, dj) in DIRS {
+                let nxt = (cur.0 + di, cur.1 + dj);
+                if !seen.contains(&nxt) && self.can_step(cur.0, cur.1, di, dj) {
+                    open.push(Reverse((cost + if di != 0 && dj != 0 { 1414 } else { 1000 }, nxt)));
+                }
+            }
+        }
+        None
+    }
+
     fn clear(&self, a: (f32, f32), b: (f32, f32)) -> bool {
         let n = ((b.0 - a.0).hypot(b.1 - a.1) / 10.0).ceil() as i32;
         (1..=n).all(|k| {
